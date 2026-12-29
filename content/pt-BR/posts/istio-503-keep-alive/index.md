@@ -32,7 +32,7 @@ A regra que evita o problema é simples de enunciar:
 
 Quem deve fechar uma conexão ociosa primeiro é sempre o cliente. Se o servidor fecha primeiro, existe uma janela em que o cliente ainda considera a conexão válida, a escolhe para uma nova requisição e descobre — tarde demais — que o outro lado já encerrou [^7]. Dependendo de quem está no caminho, o cliente enxerga isso como `connection reset`, `502` ou, no caso do Envoy, `503`. (Esse é um problema típico do HTTP/1.1; no HTTP/2, o servidor envia um frame `GOAWAY` para avisar que vai encerrar a conexão de forma graciosa antes de fechá-la.)
 
-Agora olhe para os padrões. O Envoy mantém conexões HTTP ociosas por **1 hora** por padrão, tanto no listener (downstream) quanto nos clusters (upstream) [^2]. Já os servidores de aplicação costumam fechar bem antes: o Node.js, por exemplo, usa `5 segundos` de `keepAliveTimeout` por padrão — com mais `1 segundo` de buffer (`keepAliveTimeoutBuffer`) nas versões mais recentes, totalizando 6 segundos efetivos antes de destruir o socket [^3]. Outros servidores ficam na casa das dezenas de segundos.
+Agora olhe para os padrões. O Envoy mantém conexões HTTP ociosas por **1 hora** por padrão, tanto no listener (downstream) quanto nos clusters (upstream) [^2]. Já os servidores de aplicação costumam fechar bem antes: o Node.js, por exemplo, usa 5 segundos de `keepAliveTimeout` por padrão — com mais 1 segundo de buffer (`keepAliveTimeoutBuffer`) nas versões mais recentes, totalizando 6 segundos efetivos antes de destruir o socket [^3]. Outros servidores ficam na casa das dezenas de segundos.
 
 No Istio, o Envoy é cliente em dois lugares:
 
