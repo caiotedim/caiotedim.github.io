@@ -2,7 +2,7 @@
 title: "Erro 503 UC no Istio: como corrigir o keep-alive"
 date: 2026-12-29T07:48:48-03:00
 description: "Como um desencontro de keep-alive entre Envoy e aplicação gera erros 503 UC esporádicos no Istio, e como corrigir no inbound e outbound."
-draft: true
+draft: false
 tags: ["istio", "envoy", "kubernetes", "http", "keep-alive", "503", "service-mesh"]
 math: false
 toc: true
