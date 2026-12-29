@@ -30,9 +30,9 @@ A regra que evita o problema é simples de enunciar:
 
 > O timeout de keep-alive do **cliente** deve ser estritamente menor do que o timeout do **servidor**.
 
-Quem deve fechar uma conexão ociosa primeiro é sempre o cliente. Se o servidor fecha primeiro, existe uma janela em que o cliente ainda considera a conexão válida, escolhe ela para uma nova requisição e descobre — tarde demais — que o outro lado já encerrou. Dependendo de quem está no caminho, o cliente enxerga isso como `connection reset`, `502` ou, no caso do Envoy, `503`.
+Quem deve fechar uma conexão ociosa primeiro é sempre o cliente. Se o servidor fecha primeiro, existe uma janela em que o cliente ainda considera a conexão válida, a escolhe para uma nova requisição e descobre — tarde demais — que o outro lado já encerrou [^7]. Dependendo de quem está no caminho, o cliente enxerga isso como `connection reset`, `502` ou, no caso do Envoy, `503`. (Esse é um problema típico do HTTP/1.1; no HTTP/2, o servidor envia um frame `GOAWAY` para avisar que vai encerrar a conexão de forma graciosa antes de fechá-la.)
 
-Agora olhe para os padrões. O Envoy mantém conexões HTTP ociosas por **1 hora** por padrão, tanto no listener (downstream) quanto nos clusters (upstream) [^2]. Já os servidores de aplicação costumam fechar bem antes: o Node.js, por exemplo, usa 5 segundos de keep-alive (6 segundos nas versões mais recentes) [^3]. Outros servidores ficam na casa das dezenas de segundos.
+Agora olhe para os padrões. O Envoy mantém conexões HTTP ociosas por **1 hora** por padrão, tanto no listener (downstream) quanto nos clusters (upstream) [^2]. Já os servidores de aplicação costumam fechar bem antes: o Node.js, por exemplo, usa `5 segundos` de `keepAliveTimeout` por padrão — com mais `1 segundo` de buffer (`keepAliveTimeoutBuffer`) nas versões mais recentes, totalizando 6 segundos efetivos antes de destruir o socket [^3]. Outros servidores ficam na casa das dezenas de segundos.
 
 No Istio, o Envoy é cliente em dois lugares:
 
@@ -53,7 +53,7 @@ Dois sinais ajudam a confirmar a hipótese:
 
 Para o tráfego que chega no seu pod, quem controla o timeout do cluster inbound do sidecar é o recurso `Sidecar` do Istio, no campo `inboundConnectionPool.http.idleTimeout` [^5].
 
-O exemplo abaixo aplica a configuração para toda a mesh, a partir do namespace raiz do Istio. O valor de `4s` faz sentido se o servidor da sua aplicação fecha conexões ociosas em 5 segundos: o Envoy passa a fechar antes. Ajuste o número para a sua realidade — o importante é ele ser **menor** do que o keep-alive da aplicação.
+O exemplo abaixo aplica a configuração para toda a mesh, a partir do namespace raiz do Istio. O valor de `4s` faz sentido se o servidor da sua aplicação fecha conexões ociosas em 5 segundos: o Envoy passa a fechar antes. Ajuste o número para a sua realidade — o importante é ele ser **menor** do que o keep-alive da aplicação. Se o cluster já tiver um recurso `Sidecar` chamado `default` em `istio-system`, adicione o bloco `inboundConnectionPool` nele em vez de sobrescrever o recurso existente.
 
 ```yaml
 apiVersion: networking.istio.io/v1
@@ -74,7 +74,9 @@ A alternativa é o caminho inverso: aumentar o keep-alive do servidor da aplica�
 
 ## A correção outbound
 
-Para as chamadas que saem do sidecar, o timeout é configurado por serviço de destino, no `DestinationRule`, em `trafficPolicy.connectionPool.http.idleTimeout` [^6]:
+Para as chamadas que saem do sidecar, o timeout é configurado por serviço de destino, no `DestinationRule`, em `trafficPolicy.connectionPool.http.idleTimeout` [^6]. Diferente do inbound — onde o tráfego é local (loopback) e reabrir conexões tem custo quase zero —, no outbound um timeout curto demais aumenta o churn de conexões TCP e handshakes TLS/mTLS.
+
+O exemplo abaixo usa `55s`, adequado para um upstream (como um load balancer ou gateway) que fecha conexões ociosas em 60 segundos:
 
 ```yaml
 apiVersion: networking.istio.io/v1
@@ -87,10 +89,10 @@ spec:
     connectionPool:
       http:
         # Deve ser menor do que o keep-alive de quem recebe a chamada.
-        idleTimeout: 5s
+        idleTimeout: 55s
 ```
 
-Para hosts externos ao cluster, o `DestinationRule` só faz efeito se o host estiver declarado em um `ServiceEntry`. E atenção a um detalhe: essa configuração vale para o tráfego HTTP que o Envoy enxerga. Em conexões HTTPS em que o sidecar apenas repassa o TCP criptografado, quem controla o keep-alive é a sua aplicação, não o Envoy — e aí a regra cliente < servidor precisa ser garantida no cliente HTTP da aplicação.
+Para hosts externos ao cluster, o `DestinationRule` só faz efeito se o host estiver declarado em um `ServiceEntry`. E atenção a um detalhe: essa configuração vale para o tráfego HTTP que o Envoy enxerga. Em conexões HTTPS em que o sidecar apenas repassa o TCP criptografado, quem controla o keep-alive é a sua aplicação, não o Envoy — e aí a regra cliente &lt; servidor precisa ser garantida no cliente HTTP da aplicação.
 
 ## E os retries?
 
@@ -98,9 +100,7 @@ A tentação natural é ligar retries no Envoy para "absorver" os `503`. Retry p
 
 ## Conclusão
 
-Erros `503` esporádicos no Istio nem sempre são problema da aplicação. Muitas vezes, são o resultado de uma corrida silenciosa entre dois timeouts: o Envoy, paciente por 1 hora, e o servidor da aplicação, que fecha a conexão ociosa em poucos segundos.
-
-O checklist que fica é curto:
+Quando os `503` esporádicos aparecerem sem rastro na aplicação, o checklist para investigar e corrigir é curto:
 
 - Procure `503 UC` nos access logs e acompanhe `envoy_cluster_upstream_cx_destroy_remote_with_active_rq`.
 - Para cada par cliente/servidor, garanta que o timeout de keep-alive do cliente seja estritamente menor do que o do servidor.
