@@ -1,7 +1,7 @@
 ---
-title: "Erros 503 esporádicos no Istio: o problema pode ser o keep-alive"
+title: "Erro 503 UC no Istio: como corrigir o keep-alive"
 date: 2026-12-29T07:48:48-03:00
-description: "Como um desencontro entre os timeouts de keep-alive do Envoy e da aplicação gera erros 503 esporádicos no Istio, e como corrigir inbound e outbound."
+description: "Como um desencontro de keep-alive entre Envoy e aplicação gera erros 503 UC esporádicos no Istio, e como corrigir no inbound e outbound."
 draft: true
 tags: ["istio", "envoy", "kubernetes", "http", "keep-alive", "503", "service-mesh"]
 math: false
@@ -41,7 +41,7 @@ No Istio, o Envoy é cliente em dois lugares:
 
 É por isso que o erro é esporádico e difícil de reproduzir: ele só acontece quando uma requisição chega exatamente no instante em que o servidor está fechando a conexão ociosa. Com tráfego constante, as conexões quase nunca ficam ociosas tempo suficiente. O problema aparece justamente nos momentos de tráfego espaçado — por exemplo, requisições em intervalos próximos ao timeout do servidor.
 
-## Como diagnosticar
+## Como diagnosticar o 503 UC
 
 Dois sinais ajudam a confirmar a hipótese:
 
@@ -49,7 +49,7 @@ Dois sinais ajudam a confirmar a hipótese:
 
 2. **Métricas do Envoy.** A métrica `envoy_cluster_upstream_cx_destroy_remote_with_active_rq` conta quantas conexões foram fechadas pelo outro lado enquanto havia uma requisição ativa nelas [^4]. Se esse contador cresce junto com os `503`, você encontrou a sua corrida.
 
-## A correção inbound
+## A correção inbound (Sidecar)
 
 Para o tráfego que chega no seu pod, quem controla o timeout do cluster inbound do sidecar é o recurso `Sidecar` do Istio, no campo `inboundConnectionPool.http.idleTimeout` [^5].
 
@@ -72,7 +72,7 @@ Se preferir um escopo menor, o mesmo recurso pode ser aplicado por namespace ou 
 
 A alternativa é o caminho inverso: aumentar o keep-alive do servidor da aplicação para ficar acima do timeout do Envoy. Isso também resolve, mas exige mexer em cada aplicação — e 1 hora de conexão ociosa aberta no servidor raramente é o que você quer.
 
-## A correção outbound
+## A correção outbound (DestinationRule)
 
 Para as chamadas que saem do sidecar, o timeout é configurado por serviço de destino, no `DestinationRule`, em `trafficPolicy.connectionPool.http.idleTimeout` [^6]. Diferente do inbound — onde o tráfego é local (loopback) e reabrir conexões tem custo quase zero —, no outbound um timeout curto demais aumenta o churn de conexões TCP e handshakes TLS/mTLS.
 
