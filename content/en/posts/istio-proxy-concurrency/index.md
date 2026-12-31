@@ -87,7 +87,7 @@ There's another side effect in the connection pools. Circuit breaker counters li
 
 And you get zero CPU benefit. Thirty-two threads fighting over a 2-CPU limit only produce contention, context switching, and throttling, with no extra throughput.
 
-In practice, `concurrency: 0` sizes Envoy to the node, while your container's memory limit pays the bill.
+`concurrency: 0` sizes Envoy to the node, while your container's memory limit pays the bill.
 
 ## Symptoms
 
