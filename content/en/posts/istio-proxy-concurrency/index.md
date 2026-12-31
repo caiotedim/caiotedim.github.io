@@ -28,7 +28,7 @@ In practice, that gives you three behaviors:
 - **`concurrency: 0`:** Uses all cores on the machine, meaning the entire node.
 - **Positive integer:** Runs that exact number of worker threads.
 
-The catch is that it wasn't always this way. That version history is the reason so many teams ended up with `0` thinking they had configured automatic scaling.
+The problem is that it wasn't always this way. That version history is the reason so many teams ended up with `0` thinking they had configured automatic scaling.
 
 ## The history: how the semantics changed across versions
 
@@ -55,7 +55,7 @@ For years, there was a notable inconsistency tracked in [issue istio/istio#23470
 
 The issue lays out how confusing things were at the time: Envoy's `--concurrency` flag, Istio's `concurrency` field, and the injector didn't share a single, obvious semantic. The proposal discussed there was to separate the three cases we see documented today: a positive number sets that exact thread count, `0` uses all host CPUs, and unset derives it from the pod's resource settings.
 
-In short, the confusion wasn't just on users. The project itself acknowledged the behavior was inconsistent.
+The confusion wasn't just on users. The project itself acknowledged the behavior was inconsistent.
 
 ### Where things stand today
 
@@ -87,12 +87,12 @@ There's another side effect in the connection pools. Circuit breaker counters li
 
 And you get zero CPU benefit. Thirty-two threads fighting over a 2-CPU limit only produce contention, context switching, and throttling, with no extra throughput.
 
-Bottom line: `concurrency: 0` sizes Envoy to the node, while your container's memory limit pays the bill.
+In practice, `concurrency: 0` sizes Envoy to the node, while your container's memory limit pays the bill.
 
 ## Symptoms
 
 - `istio-proxy` getting OOMKilled with no traffic increase.
-- Sidecar memory running much higher on specific pods of the same deployment, specifically the ones scheduled on larger nodes.
+- Sidecar memory running much higher on some pods of the same deployment, especially the ones scheduled on larger nodes.
 - CPU throttling on `istio-proxy` despite low average usage.
 - Dozens of `wrk:worker_N` threads inside the Envoy process.
 - Issues starting right after migrating to larger instance types or adding a new node pool.
@@ -105,7 +105,7 @@ First, check the configured value in the proxy bootstrap:
 istioctl proxy-config bootstrap <pod> -n <ns> -o json | grep -i concurrency
 ```
 
-This shows what's in `PROXY_CONFIG`, for example `0` or an unset field. It doesn't necessarily show how many worker threads Envoy actually started. To check the effective runtime value, query Envoy's `server_info`:
+This shows what's in `PROXY_CONFIG`, such as `0` or an unset field. It doesn't necessarily show how many worker threads Envoy actually started. To check the effective runtime value, query Envoy's `server_info`:
 
 ```bash
 kubectl exec <pod> -n <ns> -c istio-proxy -- pilot-agent request GET /server_info | jq '.command_line_options.concurrency'
@@ -117,7 +117,7 @@ You can also check the corresponding stat:
 kubectl exec <pod> -n <ns> -c istio-proxy -- pilot-agent request GET '/stats?filter=^server\.concurrency$'
 ```
 
-Cross-checking both values closes the loop: bootstrap tells you what was configured, and `server_info` tells you what actually ran. If configured is `0` and effective is 32 on a 32-vCPU node, you've found your bug.
+Checking both gives you the full picture: bootstrap tells you what was configured, and `server_info` tells you what actually ran. If configured is `0` and effective is 32 on a 32-vCPU node, you've found your bug.
 
 Next, trace where the value is coming from. Check MeshConfig in the `istio` ConfigMap under `istio-system`, your IstioLifecycleManager (`istioOperatorSpec.meshConfig.defaultConfig` and `values.global.proxy.concurrency`), `proxy.istio.io/config` annotations on workloads, and `ProxyConfig` resources.
 
@@ -127,11 +127,11 @@ Compare that against the `istio-proxy` container's requests and limits and the s
 
 In most cases, the best option is to remove `concurrency` altogether and let Istio calculate it from CPU limits and requests. That's the automatic behavior most people thought `0` gave them.
 
-If you prefer an explicit value, pick a small number that matches your CPU limit, for example `concurrency: 2` with a 2-CPU limit. A good rule of thumb is keeping your CPU limit greater than or equal to concurrency, since each worker can use up to 1 core.
+If you prefer an explicit value, pick a small number that matches your CPU limit, like `concurrency: 2` with a 2-CPU limit. A good rule of thumb is keeping your CPU limit greater than or equal to concurrency, since each worker can use up to 1 core.
 
 For specific high-throughput workloads, you can tune it per workload using the `proxy.istio.io/config` annotation alongside proportional `sidecar.istio.io/proxyCPU`, `sidecar.istio.io/proxyCPULimit`, `sidecar.istio.io/proxyMemory`, and `sidecar.istio.io/proxyMemoryLimit` annotations. Note that those four use the `sidecar.istio.io/` prefix, unlike `proxy.istio.io/config`.
 
-Two important caveats. First, changing concurrency requires restarting affected workloads, since it isn't applied dynamically to running proxies. Second, bumping only the memory limit treats the symptom. The root cause is too many threads for the container's size.
+Two things to keep in mind: changing concurrency requires restarting affected workloads, since it isn't applied dynamically to running proxies. And bumping only the memory limit treats the symptom, because the root cause is too many threads for the container's size.
 
 And be careful when copying gateway configs to sidecars. Dedicated gateways have a completely different sizing profile, with different requests, limits, and memory budgets.
 
