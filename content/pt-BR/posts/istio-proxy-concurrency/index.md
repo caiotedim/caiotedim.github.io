@@ -1,14 +1,14 @@
 ---
 title: "Istio-proxy OOMKilled? Verifique o concurrency: 0"
 date: 2027-01-04
-description: "No Istio, concurrency: 0 usa todos os cores do host, não o limit do container. Entenda o histórico das versões, por que isso estoura memória e como corrigir."
+description: "No Istio, concurrency: 0 usa todos os cores do host, não o limit do container. Entenda o histórico, por que isso estoura memória e como corrigir."
 draft: true
 tags: ["istio", "envoy", "kubernetes", "service-mesh", "concurrency", "oomkilled"]
 math: false
 toc: true
 ---
 
-Vi esse problema em homologação. O `istio-proxy` estava com CPU request de 1 vCPU, CPU limit de 2 e memória de 1024Mi em request e limit. Nada absurdo para um sidecar. O detalhe é que o pod caiu em um node de 32 vCPUs e a configuração de `concurrency` estava em `0`.
+Vi esse problema em homologação. O `istio-proxy` estava com CPU request de 1 vCPU, CPU limit de 2 e memória de 1Gi em request e limit. Nada absurdo para um sidecar. O detalhe é que o pod caiu em um node de 32 vCPUs e a configuração de `concurrency` estava em `0`.
 
 Com esses números, o Envoy sobe com 32 worker threads dentro de um container limitado a 2 CPUs e 1Gi de memória. São 16 vezes mais workers do que o limit de CPU comporta, cada um com seu custo próprio, dentro do mesmo teto de memória.
 
@@ -20,11 +20,11 @@ O `concurrency` define quantas worker threads o Envoy roda. Além delas existe a
 
 A referência oficial atual do Istio, na documentação do `ProxyConfig`, é direta:
 
-> The number of worker threads to run. If unset, this will be automatically determined based on CPU requests/limits. If set to 0, all cores on the machine will be used.
+> The number of worker threads to run. If unset, this will be automatically determined based on CPU limits. If set to 0, all cores on the machine will be used.
 
 Traduzindo os três casos:
 
-- Não definir: o Istio calcula as worker threads a partir dos CPU requests e limits do proxy.
+- Não definir: o Istio calcula as worker threads a partir do CPU limit do proxy e, se não houver limit definido, usa o CPU request como referência.
 - `concurrency: 0`: usa todos os cores da máquina, ou seja, do node.
 - Valor positivo: usa exatamente aquele número de worker threads.
 
@@ -83,7 +83,7 @@ Worker thread do Envoy não é uma thread vazia esperando CPU. Cada worker tem c
 
 A memória cresce com o número de workers multiplicado pelo tamanho da configuração da mesh, mais as conexões. Em uma mesh grande, a configuração já é um dos maiores consumidores de memória do sidecar. Multiplicar workers multiplica parte desse custo. Com memory limit pequeno, o container bate no teto e é OOMKilled, o que aparece como restart aparentemente aleatório da aplicação.
 
-Tem outro efeito colateral: limites de circuit breaker, como `max_connections`, são por worker. O teto efetivo vira o valor configurado multiplicado por workers e por pods. Com 32 workers, um limite pensado para 2 fica 16 vezes maior por pod.
+Tem outro efeito colateral nos connection pools. O contador de circuit breaker, como `max_connections`, é compartilhado entre os workers, mas cada worker mantém seus próprios pools e suas próprias conexões para os upstreams. Com 32 workers, multiplicam-se conexões ociosas, file descriptors e sessões TLS abertas. Na prática, isso pode fazer o proxy bater no teto de `max_connections` mais cedo, e não deixar esse teto maior.
 
 E na CPU não há ganho. Trinta e duas threads disputando um limit de 2 CPUs geram contenção, context switch e throttling, sem throughput adicional.
 
@@ -99,11 +99,25 @@ Resumindo: `concurrency: 0` dimensiona o Envoy pelo tamanho do node, mas quem pa
 
 ## Como diagnosticar
 
-Primeiro, confira o valor efetivo no bootstrap do proxy:
+Primeiro, confira o valor configurado no bootstrap do proxy:
 
 ```bash
 istioctl proxy-config bootstrap <pod> -n <ns> -o json | grep -i concurrency
 ```
+
+Esse comando mostra o que está no `PROXY_CONFIG`, por exemplo `0` ou o campo ausente. Ele não mostra necessariamente quantas worker threads o Envoy abriu de fato. Para ver o valor efetivo em runtime, consulte o `server_info` do Envoy:
+
+```bash
+kubectl exec <pod> -n <ns> -c istio-proxy -- pilot-agent request GET /server_info | jq '.command_line_options.concurrency'
+```
+
+Também dá para consultar a estatística correspondente:
+
+```bash
+kubectl exec <pod> -n <ns> -c istio-proxy -- pilot-agent request GET '/stats?filter=^server\.concurrency$'
+```
+
+Mostrar os dois valores deixa o diagnóstico fechado: o bootstrap diz o que foi configurado e o `server_info` diz o que efetivamente rodou. Se o configurado é `0` e o efetivo é 32 em um node de 32 vCPUs, você achou o problema.
 
 Depois, descubra de onde o valor vem. Os lugares para procurar são o MeshConfig no ConfigMap `istio` em `istio-system`, o IstioLifecycleManager em `istioOperatorSpec.meshConfig.defaultConfig` e `values.global.proxy.concurrency`, annotations `proxy.istio.io/config` nos workloads e recursos `ProxyConfig`.
 
@@ -115,7 +129,7 @@ A opção preferida na maioria dos casos é remover o `concurrency` e deixar o I
 
 Se preferir valor explícito, use um número pequeno e coerente com o CPU limit. Por exemplo, `concurrency: 2` com limit de 2 CPUs. A regra prática é CPU limit maior ou igual ao concurrency, porque cada worker pode usar até 1 core.
 
-Para workloads específicos de alto throughput, dá para ajustar por workload com a annotation `proxy.istio.io/config`, junto de `proxyCPU`, `proxyCPULimit`, `proxyMemory` e `proxyMemoryLimit` proporcionais.
+Para workloads específicos de alto throughput, dá para ajustar por workload com a annotation `proxy.istio.io/config`, junto das annotations `sidecar.istio.io/proxyCPU`, `sidecar.istio.io/proxyCPULimit`, `sidecar.istio.io/proxyMemory` e `sidecar.istio.io/proxyMemoryLimit` proporcionais. Note que essas quatro usam o prefixo `sidecar.istio.io/`, diferente de `proxy.istio.io/config`.
 
 Dois avisos importantes. Primeiro, mudar concurrency exige restart dos workloads afetados, porque esse campo não é aplicado dinamicamente nos proxies que já estão rodando. Segundo, aumentar só o memory limit trata o sintoma. A causa é thread demais para o tamanho do container.
 
@@ -126,3 +140,10 @@ E cuidado ao copiar configuração de gateway para sidecar. Gateway dedicado é 
 `concurrency: 0` não é automático. Ele manda o Envoy usar todos os cores do host, ignorando o tamanho que você reservou para o container. Em node grande, isso vira dezenas de worker threads disputando pouco CPU e multiplicando o custo de memória dentro de um limit apertado.
 
 Se a intenção é o Istio dimensionar sozinho, remova o campo. Se a intenção é controlar, fixe um valor coerente com o CPU limit. E se você encontrar um `0` perdido na sua mesh, vale investigar de onde ele veio antes que um node pool novo transforme isso em OOMKilled.
+
+## Referências
+
+- [Istio ProxyConfig](https://istio.io/latest/docs/reference/config/networking/proxy-config/)
+- [Istio MeshConfig](https://istio.io/latest/docs/reference/config/istio.mesh.v1alpha1/)
+- [Issue istio/istio#23470: Concurrency setting on proxy](https://github.com/istio/istio/issues/23470)
+- [Envoy threading model](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/intro/threading)
